@@ -105,6 +105,7 @@ vi.mock("./runtime.js", () => ({
 }));
 
 const mockMessagesSend = vi.hoisted(() => vi.fn());
+const mockExecute = vi.hoisted(() => vi.fn());
 const mockGetMessagesUploadServer = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ upload_url: "https://upload.vk.example/audio" }),
 );
@@ -137,6 +138,7 @@ vi.mock("vk-io", () => ({
   VK: vi.fn().mockImplementation(function () {
     return {
       api: {
+        execute: mockExecute,
         docs: {
           getMessagesUploadServer: mockGetMessagesUploadServer,
         },
@@ -227,6 +229,14 @@ function getSendCall(index = 0): VkSendCall {
   return call as VkSendCall;
 }
 
+function expectChatExecute(method: string, params: Record<string, unknown>) {
+  expect(mockExecute).toHaveBeenCalledOnce();
+  const { code } = mockExecute.mock.calls[0][0];
+  const call = /^return API\.messages\.(\w+)\((.*)\);$/.exec(code);
+  expect(call?.[1]).toBe(method);
+  expect(JSON.parse(call![2])).toEqual(params);
+}
+
 function parseVkFormatData(value: unknown): VkFormatDataPayload {
   expect(value).toBeTypeOf("string");
   return JSON.parse(value as string) as VkFormatDataPayload;
@@ -240,6 +250,7 @@ function parseVkKeyboard(value: unknown): VkKeyboardPayload {
 beforeEach(() => {
   clearVkInstances();
   mockMessagesSend.mockReset();
+  mockExecute.mockReset().mockResolvedValue({ response: 1, errors: [] });
   mockMessagesMarkAsRead.mockReset().mockResolvedValue(1);
   mockSetActivity.mockReset().mockResolvedValue(1);
   mockSendReaction.mockReset().mockResolvedValue(1);
@@ -1949,11 +1960,36 @@ describe("sendTypingVk", () => {
   it("sends typing indicator", async () => {
     await sendTypingVk("123", makeAccount());
 
+    expect(mockExecute).not.toHaveBeenCalled();
     expect(mockSetActivity).toHaveBeenCalledWith({
       group_id: 12345678,
       peer_id: 123,
       type: "typing",
     });
+  });
+
+  it("sends chat typing through execute without looking up a group_id", async () => {
+    await sendTypingVk("vk:chat:2000000001", makeAccount());
+
+    expectChatExecute("setActivity", { peer_id: 2000000001, type: "typing" });
+    expect(mockGroupsGetById).not.toHaveBeenCalled();
+    expect(mockSetActivity).not.toHaveBeenCalled();
+  });
+
+  it("propagates a failed execute request so the caller can log it", async () => {
+    const error = Object.assign(new Error("Access denied"), { code: 15 });
+    mockExecute.mockRejectedValueOnce(error);
+
+    await expect(sendTypingVk("2000000001", makeAccount())).rejects.toBe(error);
+    expect(mockExecute).toHaveBeenCalledOnce();
+  });
+
+  it("retries a transient VKScript error before confirming typing", async () => {
+    const error = Object.assign(new Error("Internal error"), { code: 10 });
+    mockExecute.mockResolvedValueOnce({ response: false, errors: [error] });
+
+    await sendTypingVk("2000000001", makeAccount());
+    expect(mockExecute).toHaveBeenCalledTimes(2);
   });
 
   it("silently returns when token is empty", async () => {
@@ -2101,10 +2137,41 @@ describe("deleteReactionVk", () => {
   it("posts deleteReaction with peer_id and cmid", async () => {
     await deleteReactionVk("123", 42, makeAccount());
 
+    expect(mockExecute).not.toHaveBeenCalled();
     expect(mockDeleteReaction).toHaveBeenCalledWith({
       peer_id: 123,
       cmid: 42,
     });
+  });
+
+  it("removes a chat reaction through execute using the conversation message id", async () => {
+    await deleteReactionVk("2000000001", 42, makeAccount());
+
+    expectChatExecute("deleteReaction", { peer_id: 2000000001, cmid: 42 });
+    expect(mockDeleteReaction).not.toHaveBeenCalled();
+  });
+
+  it("propagates VKScript errors even with a success response", async () => {
+    const error = Object.assign(new Error("Invalid cmid"), { code: 100 });
+    mockExecute.mockResolvedValueOnce({ response: 1, errors: [error] });
+
+    await expect(deleteReactionVk("2000000001", 42, makeAccount())).rejects.toBe(error);
+    expect(mockExecute).toHaveBeenCalledOnce();
+  });
+
+  it.each([0, 2, "1", true])("rejects an unconfirmed execute response of %j", async (response) => {
+    mockExecute.mockResolvedValueOnce({ response, errors: [] });
+    await expect(deleteReactionVk("2000000001", 42, makeAccount())).rejects.toThrow("deleteReaction");
+  });
+
+  it("skips missing credentials, invalid peers and non-finite cmids before execute", async () => {
+    await deleteReactionVk("2000000001", 42, makeAccount({ token: "" }));
+    await deleteReactionVk("abc", 42, makeAccount());
+    await deleteReactionVk("2000000001", Number.NaN, makeAccount());
+    await deleteReactionVk("2000000001", Number.POSITIVE_INFINITY, makeAccount());
+
+    expect(mockExecute).not.toHaveBeenCalled();
+    expect(mockDeleteReaction).not.toHaveBeenCalled();
   });
 });
 

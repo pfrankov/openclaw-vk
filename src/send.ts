@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { enqueueKeyedTask } from "openclaw/plugin-sdk/core";
 import { fetchWithSsrFGuard, SsrFBlockedError } from "openclaw/plugin-sdk/ssrf-runtime";
-import { VK, getRandomId } from "vk-io";
+import { VK, getRandomId, type Params } from "vk-io";
 import { describeMissingVkToken, resolveVkAccount } from "./accounts.js";
 import { describeVkSourceKind, resolveVkDiagLevel, vkDiag, vkDiagFailure } from "./diagnostics.js";
 import { readVkErrorCode, readVkErrorMessage, readVkErrorSystemCode } from "./vk-errors.js";
@@ -1782,6 +1782,26 @@ export async function sendFormattedMediaVk(
   return result;
 }
 
+// With community tokens, VK can reject these direct calls in chats even when
+// the same call succeeds through execute without group_id.
+async function executeVkChatAction(
+  vk: VK,
+  method: "setActivity" | "deleteReaction",
+  params: Params.MessagesSetActivityParams | Params.MessagesDeleteReactionParams,
+): Promise<void> {
+  const code = `return API.messages.${method}(${JSON.stringify(params)});`;
+  await withVkRetry(async () => {
+    const { response, errors } = await vk.api.execute<unknown>({ code });
+    // We need to handle "execute" method (VKScript) errors:
+    // vk-io doesn't throw them directly, and creating another PR in vk-io
+    // just for this is just silly
+    if (errors.length > 0)
+      throw errors[0];
+    if (response !== 1)
+      throw new Error(`VK execute did not confirm messages.${method}`);
+  });
+}
+
 export async function sendTypingVk(to: string, account: ResolvedVkAccount): Promise<void> {
   if (!account.token) {
     return;
@@ -1793,6 +1813,10 @@ export async function sendTypingVk(to: string, account: ResolvedVkAccount): Prom
   }
 
   const state = getOrCreateVkState(account.token);
+
+  if (isVkGroupPeerId(peerId))
+    return executeVkChatAction(state.vk, "setActivity", { peer_id: peerId, type: "typing" });
+
   const groupId = await resolveVkGroupId(state);
 
   await withVkRetry(async () => {
@@ -1898,6 +1922,10 @@ export async function deleteReactionVk(
     return;
   }
   const vk = getOrCreateVk(account.token);
+
+  if (isVkGroupPeerId(peerId))
+    return executeVkChatAction(vk, "deleteReaction", { peer_id: peerId, cmid });
+
   await withVkRetry(async () => {
     await vk.api.messages.deleteReaction({
       peer_id: peerId,
